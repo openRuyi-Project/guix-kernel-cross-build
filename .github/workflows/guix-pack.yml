@@ -410,8 +410,8 @@ jobs:
         uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
-          username: ${{ vars.DOCKERHUB_OEPKGS_OERVCI_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_OEPKGS_OERVCI_TOKEN }}
+          username: ${{ vars.DOCKERHUB_OEPKGS_RVCI_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_OEPKGS_RVCI_TOKEN }}
 
       - name: Load tarball(s) and re-tag
         # guix pack 加载后是 ${PACK_TAG}:latest,据此 retag 到 metadata-action 生成的最终 tag

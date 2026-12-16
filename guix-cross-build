@@ -102,7 +102,7 @@ popd
 
 echo "[4/5] Install kernel artifacts..."
 pushd "${work_path}"
-mkdir -p "${RESULT_PATH}/${git_commit}/lib/dtb"
+mkdir -p "${RESULT_PATH}/${git_commit}/lib/dtbs"
 
 # 1) modules_install 把模块放到 ${RESULT_PATH}/${git_commit}/lib/modules/<kver>/...
 make INSTALL_MOD_PATH="${RESULT_PATH}/${git_commit}" modules_install -j$(nproc)
@@ -111,9 +111,9 @@ make INSTALL_MOD_PATH="${RESULT_PATH}/${git_commit}" modules_install -j$(nproc)
 cp vmlinux                    "${RESULT_PATH}/${git_commit}/vmlinux"
 cp arch/riscv/boot/Image      "${RESULT_PATH}/${git_commit}/Image"
 
-# 3) 装 dtb(保留 vendor 子目录:lib/dtb/sifive/xxx.dtb、lib/dtb/starfive/xxx.dtb)
+# 3) 装 dtb(保留 vendor 子目录:lib/dtbs/sifive/xxx.dtb、lib/dtbs/starfive/xxx.dtb)
 (cd arch/riscv/boot/dts && \
-    find . -name '*.dtb' -exec install -m 644 -D {} "${RESULT_PATH}/${git_commit}/lib/dtb/{}" \;)
+    find . -name '*.dtb' -exec install -m 644 -D {} "${RESULT_PATH}/${git_commit}/lib/dtbs/{}" \;)
 popd
 
 # create modules archive

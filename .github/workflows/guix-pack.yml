@@ -1,0 +1,461 @@
+name: Guix Pack Linux Build
+
+# 在 CI 环境中从零安装最新 Guix(从 ci.z572.online 单一源),使用
+# guix time-machine 拉取指定 commit,执行 `guix pack -f docker` 把
+# manifest.scm 描述的 riscv64-linux-gnu 交叉工具链打包为 Docker 镜像。
+#
+# 沿用旧 docker-image.yml(已重命名为 .disabled)的标签/命名约定:
+#   REGISTRY/IMAGE_NAME = hub.oepkgs.net/rvci/guix-kernel-cross-build
+#
+#   触发            推送到 registry 的 tag
+#   v*        →     <tag>            + release
+#   dev-v*    →     <tag>            + dev
+#
+# PACK_TAG 是 guix pack 内部镜像 tag,仅供 docker load 后 retag 使用,
+# 不会出现在最终推送列表里。本流水线不依赖任何 base image,触发条件为
+# 纯 git tag push(无手动 dispatch)。
+
+on:
+  push:
+    tags:
+      - "v*"
+      - "dev-v*"
+
+# 同一 tag 多次 push 取消旧 run,避免 GH 端 webhook 漏触发的旧 run 跟新 run 抢资源
+concurrency:
+  group: guix-pack-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DEFAULT_GUIX_COMMIT: '380e3fa8005d2dd393143a208631cf672b8e838a'
+  REGISTRY: hub.oepkgs.net
+  IMAGE_NAME: rvci/guix-kernel-cross-build
+  PACK_TAG: guix-pack
+  SUBSTITUTE_URLS: 'https://ci.guix.gnu.org https://bordeaux.guix.gnu.org https://bordeaux-singapore-mirror.cbaines.net'
+
+jobs:
+  pack:
+    name: guix pack → docker
+    runs-on: ubuntu-latest
+    timeout-minutes: 720
+
+    steps:
+      - name: Free up disk space on runner
+        run: |
+          echo "Before cleanup:"
+          df -h / /tmp
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                       /opt/hostedtoolcache/CodeQL /opt/microsoft
+          sudo apt-get clean
+          echo "After cleanup:"
+          df -h / /tmp
+
+      - uses: actions/checkout@v4
+
+      - name: Install Guix
+        run: |
+          set -euo pipefail
+          echo "==> Installing latest Guix from ci.z572.online"
+
+          # guix-daemon 需要 guixbuild 组 + N 个 builder 用户
+          sudo groupadd --system guixbuild 2>/dev/null || true
+          for i in $(seq 1 10); do
+            sudo useradd -g guixbuild -G guixbuild -d /var/empty \
+                         -s /usr/sbin/nologin -M -N \
+                         -u $((30000 + i)) "guixbuilder${i}" 2>/dev/null || true
+          done
+
+          # 单一来源,统一存为 guix-binary.tar.xz,不依赖响应头里的 filename
+          tarball="guix-binary.tar.xz"
+          guix_url="https://ci.z572.online/search/latest/archive?query=spec:guix-binary+status:success+system:x86_64-linux+guix-binary.tar.xz"
+
+          tmpdir="$(mktemp -d)"
+          pushd "${tmpdir}" >/dev/null
+          echo "    trying ${guix_url}"
+          if ! wget -q --timeout=120 --tries=3 -O "${tarball}.part" "${guix_url}"; then
+            echo "::error::Failed to download Guix from ${guix_url}"
+            popd >/dev/null; rm -rf "${tmpdir}"; exit 1
+          fi
+          # 校验 xz magic 防止误把 404 HTML 当 xz
+          if [ ! -s "${tarball}.part" ] || ! file "${tarball}.part" | grep -qi 'xz compressed'; then
+            echo "::error::Downloaded file is not a valid xz tarball"
+            file "${tarball}.part"
+            popd >/dev/null; rm -rf "${tmpdir}"; exit 1
+          fi
+          mv "${tarball}.part" "${tarball}"
+          echo "    ✔ downloaded Guix from ci.z572.online"
+
+          # tarball 内是 ./gnu/... 与 ./var/guix/... 的相对路径,
+          # 需直接 -C / 解压,把它们落到正确位置(不能再 mv gnu/* /var/guix/)
+          sudo tar -C / -xf "${tarball}"
+          popd >/dev/null
+          rm -rf "${tmpdir}"
+
+          # 注意:不能用 /root/.config/guix/current 软链,因 /root 模式 700
+          # runner 用户无权访问;改用裸路径 /var/guix/profiles/per-user/root/current-guix
+
+          # 全局 PATH/语种/证书环境,所有后续步骤 source 此文件
+          # 用 ${VAR:-} 兼容未设值,避免 set -u 触发 unbound variable
+          sudo tee /etc/profile.d/guix.sh >/dev/null <<'EOF'
+          export GUIX_PROFILE="/var/guix/profiles/per-user/root/current-guix"
+          export PATH="${GUIX_PROFILE}/bin:${GUIX_PROFILE}/sbin:${PATH:-}"
+          export INFOPATH="${GUIX_PROFILE}/share/info:${INFOPATH:-}"
+          export MANPATH="${GUIX_PROFILE}/share/man:${MANPATH:-}"
+          export GUIX_LOCPATH="${GUIX_PROFILE}/lib/locale"
+          export SSL_CERT_DIR=/etc/ssl/certs
+          export GIT_SSL_CAINFO=/etc/ssl/certs/ca-certificates.crt
+          EOF
+          sudo chmod 0755 /etc/profile.d/guix.sh
+          # shellcheck disable=SC1091
+          source /etc/profile.d/guix.sh
+
+          # 守护进程默认 substitute URL(供 guix-daemon.conf 使用)
+          sudo mkdir -p /etc/guix
+          sudo tee /etc/guix/guix-daemon.conf >/dev/null <<EOF
+          substitute-urls = ${SUBSTITUTE_URLS}
+          EOF
+          cat /etc/guix/guix-daemon.conf
+
+          # 导入 substitute 签名公钥 → /etc/guix/acl(由 current-acl 读取)
+          #
+          # 关键:用 `guix archive --authorize < key.pub` 一个个导入,
+          # 让 Guix 自己处理 canonical S-expression 格式。
+          # 不能直接把多个 key cat 到 /etc/guix/signing-key.pub——
+          # guix-daemon 加载 ACL 时,read-string 只取首个 sexp,后续 key
+          # 会污染 buffer,导致 sexp->canonical-sexp 写阶段撞到 #f 报
+          # "unsupported sexp item type"。
+          # 也不用 `guix archive --generate-key`——那只生成 *本地*
+          # archive-import 用的自签密钥,不是 substitute 验签密钥。
+          #
+          # ci.z572.online 的 tarball 自带 4 个官方 substitute 公钥
+          # (share/guix/{ci.guix.info,ci.guix.gnu.org,bordeaux.guix.gnu.org,
+          # berlin.guix.gnu.org}.pub),Ed25519 canonical S-expression 格式。
+          # 第一次 --authorize 调用前,确保 /etc/guix/signing-key.pub 不存在,
+          # 否则 ensure-acl 会先去读它并失败。
+          sudo rm -f /etc/guix/signing-key.pub
+          sudo rm -f /etc/guix/acl
+
+          # tarball 内的 guix 包 share/guix 目录(guix package 解压后是
+          # /var/guix/profiles/per-user/root/current-guix 的内容)
+          # 用绝对路径调 guix:sudo 会重置 PATH,不能依赖 source 后的 PATH
+          guix_bin="${GUIX_PROFILE}/bin/guix"
+          guix_pub_dir="${GUIX_PROFILE}/share/guix"
+          if [ -x "${guix_bin}" ] && [ -d "${guix_pub_dir}" ]; then
+            for key_pub in "${guix_pub_dir}"/*.pub; do
+              [ -f "${key_pub}" ] || continue
+              echo "    authorizing $(basename "${key_pub}")"
+              if sudo "${guix_bin}" archive --authorize < "${key_pub}" 2>&1; then
+                echo "    ✔ $(basename "${key_pub}")"
+              else
+                echo "    ::warning::failed to authorize $(basename "${key_pub}")"
+              fi
+            done
+          else
+            echo "::warning::${guix_pub_dir} or ${guix_bin} not found; substitute verification disabled"
+          fi
+          ls -la /etc/guix/
+
+          # 装完探测实际版本(替代硬编码 GUIX_VERSION)
+          guix --version
+
+      - name: Start guix-daemon
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          source /etc/profile.d/guix.sh
+
+          echo "==> Starting guix-daemon"
+          sudo "${GUIX_PROFILE}/bin/guix-daemon" \
+               --build-users-group=guixbuild \
+               --substitute-urls="${SUBSTITUTE_URLS}" \
+               >/tmp/guix-daemon.log 2>&1 &
+          echo $! | sudo tee /var/run/guix-daemon.pid >/dev/null
+
+          # 等 socket 就绪,最多 30s
+          for i in $(seq 1 30); do
+            if guix --version >/dev/null 2>&1; then
+              echo "guix-daemon is up (pid=$(cat /var/run/guix-daemon.pid))"
+              guix --version
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::guix-daemon failed to start"
+          sudo cat /tmp/guix-daemon.log
+          exit 1
+
+      - name: Show manifest.scm
+        # 失败时方便在日志里核对实际打包的 manifest
+        run: cat manifest.scm
+
+      - name: Resolve parameters
+        id: params
+        run: |
+          guix_commit="${DEFAULT_GUIX_COMMIT}"
+
+          {
+            echo "guix_commit=${guix_commit}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Resolved parameters:"
+          echo "  guix_commit = ${guix_commit}"
+
+      - name: Run guix time-machine pack
+        env:
+          GUIX_COMMIT: ${{ steps.params.outputs.guix_commit }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          source /etc/profile.d/guix.sh
+
+          pack_dir="${RUNNER_TEMP}/guix-pack-out"
+          rm -rf "${pack_dir}" && mkdir -p "${pack_dir}"
+          # 切到 workspace 让 manifest.scm 里的 (local-file "guix-cross-build")
+          # 能解析到仓库根的脚本
+          cd "${{ github.workspace }}"
+
+          echo "==> guix time-machine ${GUIX_COMMIT}"
+          echo "==> image-tag=${PACK_TAG} (内部)"
+          # --fallback   : substitute hash 失配时回退本地构建
+          # --no-grafts  : 禁用 graft 更新,避免额外的 source 拉取
+          # -S 的目标写 profile 根相对路径:computed-file 的 bin/ 直接并进
+          # profile 根(不是 guix-cross-build/ 子目录)。
+          # -S /bin/bash:guix-cross-build 脚本 shebang 是 #!/bin/bash,
+          # 镜像根没有 /bin/bash,内核会报
+          # "cannot execute: required file not found"
+          # !!注释绝不能插在续行符 \ 的中间:行尾 \ 会把注释行拼进命令,
+          # # 后的内容连同后续 -S 一起被吞,-S 会变成独立命令执行
+          # (dev-v70 踩过:guix pack 成功但脚本 "line 31: -S: command not found")
+          # 故意不带 -q: 之前的 dev-v51 失败时 -q 吞掉了 guix 的真实错误,
+          # 只能从下游 "no .tar file" 推断。加 2>&1 把 stderr 也重定向到日志
+          guix time-machine --commit="${GUIX_COMMIT}" -- \
+               pack -m ./manifest.scm \
+                    -f docker \
+                    --max-layers=50 \
+                    --no-offload \
+                    --fallback \
+                    --no-grafts \
+                    --image-tag="${PACK_TAG}" \
+                    --save-provenance \
+                    --entry-point=bin/bash \
+                    -S /bin/sh=bin/sh \
+                    -S /bin/bash=bin/bash \
+                    -S /usr/bin/env=bin/env \
+                    -S /usr/bin/guix-cross-build=bin/guix-cross-build \
+                    2>&1 | tee /tmp/guix-pack.log
+          pack_rc=${PIPESTATUS[0]}
+          if [ "${pack_rc}" -ne 0 ]; then
+            echo "::error::guix time-machine pack failed with exit code ${pack_rc}"
+            echo "::error::last 80 lines of /tmp/guix-pack.log:"
+            tail -n 80 /tmp/guix-pack.log
+            # guix 只提示 "View build log at /var/log/guix/drvs/...",真正的
+            # builder 报错在那些 .drv.gz 里;runner 是一次性的,失败时必须
+            # 当场解压 dump 出来,否则只有 "exit code 1" 没有原因
+            echo "==> dumping recent drv build logs from /var/log/guix/drvs/"
+            sudo sh -c 'ls -t /var/log/guix/drvs/*/*/*.drv.gz 2>/dev/null | head -5' \
+              | while read -r drvlog; do
+                  echo "=== ${drvlog} ==="
+                  sudo zcat "${drvlog}" | tail -n 60 || true
+                done
+            exit "${pack_rc}"
+          fi
+
+          echo "==> pack finished"
+          # guix pack 把 tarball 落到 /gnu/store/<hash>-...docker-pack.tar.gz,
+          # 但新 guix(time-machine 拉的 380e3fa8)在 cwd 不再创建 result 软链
+          # 主动从 /gnu/store 找 docker-pack 相关文件(*.tar + provenance *.json)
+          # 拷到 pack_dir。runner 是新鲜的,/gnu/store 里只有本轮 pack 的产物。
+          echo "==> moving pack output to ${pack_dir}"
+          mapfile -t pack_outputs < <(find /gnu/store -maxdepth 1 \
+                                          \( -name '*-docker-pack.tar' \
+                                          -o -name '*-docker-pack.tar.gz' \
+                                          -o -name '*-docker-pack.json' \) 2>/dev/null \
+                                          | sort)
+          if [ "${#pack_outputs[@]}" -eq 0 ]; then
+            echo "::error::no docker-pack output found in /gnu/store after pack"
+            exit 1
+          fi
+          for f in "${pack_outputs[@]}"; do
+            cp -v "${f}" "${pack_dir}/"
+          done
+          ls -lh "${pack_dir}"
+
+      - name: Locate produced docker tarball(s)
+        id: locate
+        run: |
+          set -euo pipefail
+          pack_dir="${RUNNER_TEMP}/guix-pack-out"
+
+          mapfile -t docker_tars < <(find "${pack_dir}" -maxdepth 2 -type f \( -name '*.tar' -o -name '*.tar.gz' -o -name '*.tgz' \) | sort)
+          mapfile -t provenance  < <(find "${pack_dir}" -maxdepth 2 -type f -name '*.json' | sort)
+
+          if [ "${#docker_tars[@]}" -eq 0 ]; then
+            echo "::error::guix pack did not produce any .tar file"
+            ls -lhR "${pack_dir}"
+            exit 1
+          fi
+
+          {
+            echo "docker_tars<<EOF"
+            printf '%s\n' "${docker_tars[@]}"
+            echo "EOF"
+            echo "provenance<<EOF"
+            printf '%s\n' "${provenance[@]:-}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Detected docker tarballs:"
+          printf '  %s\n' "${docker_tars[@]}"
+          if [ "${#provenance[@]}" -gt 0 ]; then
+            echo "Detected provenance files:"
+            printf '  %s\n' "${provenance[@]}"
+          fi
+
+      - name: Stage artifacts for upload
+        # 只把 .tar(镜像) + .json(provenance) 拷出来,避免把临时文件一并上传
+        run: |
+          set -euo pipefail
+          stage="${RUNNER_TEMP}/guix-pack-stage"
+          rm -rf "${stage}" && mkdir -p "${stage}"
+
+          while IFS= read -r f; do
+            [ -n "${f}" ] || continue
+            cp -v "${f}" "${stage}/"
+          done < <(echo "${{ steps.locate.outputs.docker_tars }}" | grep -v '^EOF$')
+
+          while IFS= read -r f; do
+            [ -n "${f}" ] || continue
+            cp -v "${f}" "${stage}/"
+          done < <(echo "${{ steps.locate.outputs.provenance }}" | grep -v '^EOF$')
+
+          ls -lh "${stage}"
+
+      - name: Upload docker tarball(s) as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: guix-pack
+          path: ${{ runner.temp }}/guix-pack-stage/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Stop guix-daemon
+        if: always()
+        # always() 触发,即便前序步骤失败也清理守护进程
+        run: |
+          set +e
+          if [ -f /var/run/guix-daemon.pid ]; then
+            pid="$(cat /var/run/guix-daemon.pid)"
+            if kill -0 "${pid}" 2>/dev/null; then
+              echo "Stopping guix-daemon (pid=${pid})"
+              sudo kill "${pid}"
+              sleep 2
+              sudo kill -9 "${pid}" 2>/dev/null || true
+            fi
+          fi
+          pkill -9 guix-daemon 2>/dev/null || true
+
+  push:
+    name: push image to registry
+    needs: pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Download docker tarball(s)
+        uses: actions/download-artifact@v4
+        with:
+          name: guix-pack
+          path: ${{ runner.temp }}/guix-pack-stage/
+
+      - name: Generate Docker metadata
+        id: meta
+        uses: docker/metadata-action@v3
+        with:
+          images: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          # 命名规则参见文件顶部;v* → release,dev-v* → dev
+          tags: |
+            type=raw,value={{tag}}
+            type=raw,value=release,enable=${{ !startsWith(github.ref, 'refs/tags/dev-v') }}
+            type=raw,value=dev,enable=${{ startsWith(github.ref, 'refs/tags/dev-v') }}
+
+      - name: Resolve final tags
+        id: tags
+        # docker/metadata-action 的 outputs.tags 是多行 newline-separated
+        # 字符串(每行一条完整 tag,如 "REGISTRY/IMAGE:tag"),直接传
+        # 给下游 mapfile <<< 用即可。不要试图用 jq 把多行再包成 JSON
+        # 数组 - 任何 jq 路径都踩坑:
+        #   - jq -R .        : 每行 parse 成 JSON,撞 "..." 报 invalid
+        #   - jq -Rs         : 实际退化成 raw 模式,行为不如预期
+        #   - jq -s '.[0]|...' : slurp 模式试图把整段当 JSON parse,撞 ":"
+        #                       后 tag 名抛 "Invalid numeric literal"
+        # 最干净的路径:不解析,直接用 GH Actions 的多行 output 格式
+        # (<<EOF ... EOF) 透传到 GITHUB_OUTPUT,下游用 mapfile <<< 切行。
+        # 注意:GITHUB_OUTPUT 块里不要写 GH Actions 表达式,会被替换、
+        # 插入换行,搞坏块结构。
+        run: |
+          set -euo pipefail
+          {
+            echo "tags_json<<EOF"
+            printf '%s\n' "${{ steps.meta.outputs.tags }}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          echo "Resolved tags:"
+          printf '%s\n' "${{ steps.meta.outputs.tags }}" | sed 's/^/  /'
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ vars.DOCKERHUB_OEPKGS_RVCI_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_OEPKGS_RVCI_TOKEN }}
+
+      - name: Load tarball(s) and re-tag
+        # guix pack 加载后是 ${PACK_TAG}:latest,据此 retag 到 metadata-action 生成的最终 tag
+        run: |
+          set -euo pipefail
+          stage="${{ runner.temp }}/guix-pack-stage"
+
+          shopt -s nullglob
+          tars=("${stage}"/*.tar "${stage}"/*.tar.gz "${stage}"/*.tgz)
+          if [ "${#tars[@]}" -eq 0 ]; then
+            echo "::error::no .tar/.tar.gz/.tgz artifact found in ${stage}"
+            ls -lh "${stage}"
+            exit 1
+          fi
+
+          for t in "${tars[@]}"; do
+            echo "==> Loading ${t}"
+            docker load --input "${t}"
+          done
+
+          echo "==> Loaded images:"
+          docker image ls --format '  {{.Repository}}:{{.Tag}}' \
+            | grep -E "^${PACK_TAG}:" || true
+
+          # tags_json 是多行 newline-separated 字符串,mapfile here-string
+          # 按行切。GH Actions 把 \n 当真实换行,here-string 直接吃。
+          mapfile -t final_tags <<<"${{ steps.tags.outputs.tags_json }}"
+          for tag in "${final_tags[@]}"; do
+            [ -n "${tag}" ] || continue
+            docker tag "${PACK_TAG}:latest" "${tag}"
+          done
+
+          echo "==> Final tags to push:"
+          for tag in "${final_tags[@]}"; do
+            [ -n "${tag}" ] || continue
+            echo "  ${tag}"
+          done
+
+      - name: Push image(s)
+        run: |
+          set -euo pipefail
+          mapfile -t final_tags <<<"${{ steps.tags.outputs.tags_json }}"
+          for tag in "${final_tags[@]}"; do
+            [ -n "${tag}" ] || continue
+            echo "==> Pushing ${tag}"
+            docker push "${tag}"
+          done

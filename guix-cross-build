@@ -90,6 +90,14 @@ echo "[2/5] Configure kernel (defconfig)..."
 pushd "${work_path}"
 export CROSS_COMPILE=riscv64-linux-gnu-
 export ARCH=riscv
+
+# 输出本次构建使用的工具链:CC 的 gnu/store 完整路径 + gcc/make 版本
+# 从一开始就明确内核是用哪把编译器编的
+echo "==> Build toolchain:"
+echo "    CC   : $(command -v "${CROSS_COMPILE}gcc")"
+"${CROSS_COMPILE}gcc" --version | head -1 | sed 's/^/    /'
+echo "    make : $(make --version | head -1)"
+
 make "${defconfig_target}"
 popd
 
@@ -98,6 +106,11 @@ pushd "${work_path}"
 make Image   -j"$(nproc)"
 make modules -j"$(nproc)"
 make dtbs    -j"$(nproc)"
+
+# 内核构建时生成 include/generated/compile.h,其中 CC_VERSION_TEXT 是
+# 实际编进 vmlinux 的编译器,与上面 Build toolchain 的版本应一致
+echo "==> Kernel recorded compiler:"
+grep CC_VERSION_TEXT include/generated/compile.h | sed 's/^/    /' || true
 popd
 
 echo "[4/5] Install kernel artifacts..."
